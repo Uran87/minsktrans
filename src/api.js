@@ -11,8 +11,9 @@
 import * as mockApi from './mock.js';
 import { apiTransportValue } from './constants.js';
 
-const API_BASE = (import.meta.env.VITE_API_BASE || '/api/v1').replace(/\/+$/, '');
-const LOCAL_API_BASE = (import.meta.env.VITE_LOCAL_API_BASE || '/api').replace(/\/+$/, '');
+const APP_BASE = import.meta.env.BASE_URL || '/';
+const API_BASE = (import.meta.env.VITE_API_BASE || `${APP_BASE}api/v1`).replace(/\/+$/, '');
+const LOCAL_API_BASE = (import.meta.env.VITE_LOCAL_API_BASE || `${APP_BASE}api`).replace(/\/+$/, '');
 const REQUEST_TIMEOUT = 25_000;
 const LOCAL_REQUEST_TIMEOUT = 4_000;
 const LOCAL_LIVE_TIMEOUT = 20_000;

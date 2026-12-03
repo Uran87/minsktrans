@@ -60,12 +60,17 @@ Vanilla JS + Vite + OpenLayers, базовые слои — maps.by и Белг�
 docker compose up --build -d
 ```
 
-Открыть: **http://localhost:8080**
+Открыть: **http://localhost:8080/mtrans/**
+
+Базовый путь задаётся переменной `HOME_PAGE` (по умолчанию `https://nipd.by/mtrans/`):
+Vite собирает ассеты с префиксом `/mtrans/`, а nginx обслуживает и `/mtrans/…`, и корень —
+внешний прокси может как снимать префикс, так и передавать его в контейнер.
+API автоматически становится `/mtrans/api/v1`.
 
 `docker compose` поднимает два сервиса:
 
 - `api` — Node.js backend, SQLite (`/data/minsktrans.db`), фоновые задачи;
-- `web` — nginx со статикой SPA и проксированием `/api/*` на backend.
+- `web` — nginx со статикой SPA и проксированием `/api/*` и `/mtrans/api/*` на backend.
 
 При первом запуске backend пытается загрузить остановки, маршруты и расписания из API.
 Если API недоступен, база остаётся пустой; демо-режим при необходимости включается
@@ -100,8 +105,9 @@ APP_PORT=8081 docker compose up --build -d
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `APP_PORT` | `8080` | Порт, на котором открывается приложение |
+| `HOME_PAGE` | `https://nipd.by/mtrans/` | Публичный адрес; из его пути берётся базовый путь Vite (`/mtrans/`) |
 | `API_ORIGIN` | `http://194.158.195.62:41290` | Внешний API, куда backend проксирует `/api/v1/*` |
-| `VITE_API_BASE` | `/api/v1` | Путь live-API, который использует фронтенд |
+| `VITE_API_BASE` | вычисляется (`/mtrans/api/v1`) | Путь live-API; пустое значение — от `HOME_PAGE` |
 | `VITE_MOCK_DEFAULT` | `false` | Включить демо-режим при первом открытии |
 | `VITE_DEV_API_TARGET` | `http://localhost:3000` | Куда Vite проксирует `/api` в dev-режиме |
 | `AUTO_BOOTSTRAP` | `true` | При пустой базе сразу загрузить справочники |
@@ -115,6 +121,16 @@ APP_PORT=8081 docker compose up --build -d
 | `TRACE_FOCUS_HOURS` | `6` | Через сколько часов менять фокус-маршруты |
 | `TRACE_RETENTION_DAYS` | `14` | Сколько дней хранить сырые GPS-точки |
 
+Базовый путь — это `pathname` из `HOME_PAGE`. После изменения адреса пересоберите web:
+
+```bash
+HOME_PAGE=https://example.com/foo/ docker compose build web
+docker compose up -d
+```
+
+Приложение будет доступно по `/foo/`, API — по `/foo/api/v1`; nginx в контейнере
+обслуживает и префикс, и корень, поэтому подходит и прокси со снятием префикса.
+
 ## Локальная разработка
 
 ```bash
@@ -127,7 +143,7 @@ npm run server
 npm run dev
 ```
 
-Открыть: **http://localhost:5173**
+Открыть: **http://localhost:5173/mtrans/** (базовый путь берётся из `HOME_PAGE` в `.env`).
 
 Vite проксирует запросы `/api` на `VITE_DEV_API_TARGET` (по умолчанию `http://localhost:3000`),
 а backend уже проксирует `/api/v1/*` во внешний API и отдаёт локальные маршруты/геометрию.

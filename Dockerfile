@@ -16,10 +16,12 @@ COPY . .
 
 # Значения по умолчанию можно переопределить при сборке:
 #   docker build --build-arg VITE_MOCK_DEFAULT=true .
-ARG VITE_API_BASE=/api/v1
+ARG VITE_API_BASE=
 ARG VITE_MOCK_DEFAULT=false
+ARG HOME_PAGE=
 ENV VITE_API_BASE=$VITE_API_BASE \
-    VITE_MOCK_DEFAULT=$VITE_MOCK_DEFAULT
+    VITE_MOCK_DEFAULT=$VITE_MOCK_DEFAULT \
+    HOME_PAGE=$HOME_PAGE
 
 RUN npm run build
 
