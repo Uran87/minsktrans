@@ -110,6 +110,30 @@ async function bootstrap(db) {
   }
 }
 
+/** Догоняем официальные треки, если в базе есть варианты без них. */
+function trackCatchup(db) {
+  if (stopped) return;
+
+  try {
+    const missing = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+           FROM route_variants v
+           JOIN routes r ON r.id = v.route_id
+           LEFT JOIN geometry_versions g ON g.id = v.current_geometry_id
+          WHERE r.active = 1 AND (g.source IS NULL OR g.source <> 'minsktrans_track')`,
+      )
+      .get();
+
+    if (Number(missing.count) === 0) return;
+
+    log(`sync-tracks: ${missing.count} вариантов без официального трека — запускаю`);
+    guard(db, 'sync-tracks').catch(() => {});
+  } catch (error) {
+    log(`sync-tracks startup: ${errorMessage(error)}`);
+  }
+}
+
 export function startScheduler(db) {
   if (!config.jobsEnabled) {
     log('планировщик отключён (JOBS_ENABLED=false)');
@@ -118,10 +142,20 @@ export function startScheduler(db) {
 
   stopped = false;
 
+  const emptyAtStart =
+    Number(db.prepare('SELECT COUNT(*) AS count FROM stops').get().count) === 0;
+
   if (config.autoBootstrap) {
     setTimeout(() => {
       bootstrap(db).catch((error) => log(`bootstrap: ${errorMessage(error)}`));
     }, 2_000).unref?.();
+  }
+
+  // При обновлении на существующей базе bootstrap не запускается,
+  // поэтому официальные треки догружаем фоново при старте.
+  // На пустой базе это сделает bootstrap после sync-schedules.
+  if (config.lookoutEnabled && !emptyAtStart) {
+    setTimeout(() => trackCatchup(db), 10_000).unref?.();
   }
 
   timers.push(
