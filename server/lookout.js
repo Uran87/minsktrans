@@ -40,13 +40,36 @@ function baseUrl() {
   return config.lookoutBase.replace(/\/+$/, '');
 }
 
-function withTimeout(timeoutMs) {
+/**
+ * Жёсткий дедлайн: даже если fetch завис на DNS/соединении и не реагирует
+ * на abort, job продолжит работу и посчитает ошибку.
+ */
+function raceTimeout(promise, timeoutMs, label) {
+  let timer;
+
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new LookoutError(`${label}: таймаут ${timeoutMs} мс`, false)),
+      timeoutMs,
+    );
+  });
+
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return {
-    signal: controller.signal,
-    done: () => clearTimeout(timer),
-  };
+  const timer = setTimeout(() => controller.abort(), config.lookoutTimeoutMs);
+
+  try {
+    return await raceTimeout(
+      fetch(url, { ...options, signal: controller.signal }),
+      config.lookoutTimeoutMs + 1_000,
+      'lookout',
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Последовательная очередь с паузой между сетевыми запросами. */
@@ -82,42 +105,35 @@ function cookiesFrom(response) {
 }
 
 async function createSession() {
-  const timeout = withTimeout(config.lookoutTimeoutMs);
+  const response = await fetchWithTimeout(`${baseUrl()}/Home/Index/minsk`, {
+    headers: {
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'ru',
+      'User-Agent': USER_AGENT,
+    },
+    redirect: 'follow',
+  });
 
-  try {
-    const response = await fetch(`${baseUrl()}/Home/Index/minsk`, {
-      headers: {
-        Accept: 'text/html,application/xhtml+xml',
-        'Accept-Language': 'ru',
-        'User-Agent': USER_AGENT,
-      },
-      redirect: 'follow',
-      signal: timeout.signal,
-    });
-
-    if (!response.ok) {
-      throw new LookoutError(`HTTP ${response.status} при получении страницы`, true);
-    }
-
-    const html = await response.text();
-    const token = html.match(
-      /name="__RequestVerificationToken"[^>]*value="([^"]+)"/,
-    )?.[1];
-
-    if (!token) {
-      throw new LookoutError('На странице не найден __RequestVerificationToken', true);
-    }
-
-    session = {
-      token,
-      cookie: cookiesFrom(response),
-      createdAt: Date.now(),
-    };
-
-    return session;
-  } finally {
-    timeout.done();
+  if (!response.ok) {
+    throw new LookoutError(`HTTP ${response.status} при получении страницы`, true);
   }
+
+  const html = await response.text();
+  const token = html.match(
+    /name="__RequestVerificationToken"[^>]*value="([^"]+)"/,
+  )?.[1];
+
+  if (!token) {
+    throw new LookoutError('На странице не найден __RequestVerificationToken', true);
+  }
+
+  session = {
+    token,
+    cookie: cookiesFrom(response),
+    createdAt: Date.now(),
+  };
+
+  return session;
 }
 
 async function getSession(force = false) {
@@ -149,33 +165,26 @@ async function requestTrack(current, transport, route) {
 
     if (current.cookie) headers.Cookie = current.cookie;
 
-    const timeout = withTimeout(config.lookoutTimeoutMs);
+    const response = await fetchWithTimeout(`${baseUrl()}/Data/Track`, {
+      method: 'POST',
+      headers,
+      body,
+    });
+
+    if (response.status === 400 || response.status === 403 || response.status === 500) {
+      throw new LookoutError(`HTTP ${response.status}`, true);
+    }
+    if (!response.ok) {
+      throw new LookoutError(`HTTP ${response.status}`, false);
+    }
+
+    const text = await response.text();
+    if (!text.trim()) return null;
 
     try {
-      const response = await fetch(`${baseUrl()}/Data/Track`, {
-        method: 'POST',
-        headers,
-        body,
-        signal: timeout.signal,
-      });
-
-      if (response.status === 400 || response.status === 403 || response.status === 500) {
-        throw new LookoutError(`HTTP ${response.status}`, true);
-      }
-      if (!response.ok) {
-        throw new LookoutError(`HTTP ${response.status}`, false);
-      }
-
-      const text = await response.text();
-      if (!text.trim()) return null;
-
-      try {
-        return JSON.parse(text);
-      } catch {
-        throw new LookoutError('Ответ не является JSON', true);
-      }
-    } finally {
-      timeout.done();
+      return JSON.parse(text);
+    } catch {
+      throw new LookoutError('Ответ не является JSON', true);
     }
   });
 }

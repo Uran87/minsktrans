@@ -759,6 +759,8 @@ export async function syncTracks(db) {
 
   if (!routes.length) return { routes: 0, variants: 0, updated: 0 };
 
+  log(`sync-tracks: старт, маршрутов ${routes.length}`);
+
   let variants = 0;
   let updated = 0;
   let skipped = 0;
@@ -767,7 +769,16 @@ export async function syncTracks(db) {
   let consecutiveErrors = 0;
   const results = [];
 
-  for (const route of routes) {
+  for (let index = 0; index < routes.length; index += 1) {
+    const route = routes[index];
+
+    if (index % 20 === 0) {
+      log(
+        `sync-tracks: ${index + 1}/${routes.length}, updated=${updated}, ` +
+          `skipped=${skipped}, notFound=${notFound}, errors=${errors}`,
+      );
+    }
+
     let track = null;
 
     try {
