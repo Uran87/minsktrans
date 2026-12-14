@@ -38,6 +38,15 @@ export const config = {
   traceRetentionDays: numeric(process.env.TRACE_RETENTION_DAYS, 14),
   traceTripGapMs: numeric(process.env.TRACE_TRIP_GAP_MS, 15 * 60_000),
 
+  // Официальные треки маршрутов с minsktrans.by (/lookout_yard/Data/Track).
+  lookoutEnabled: boolean(process.env.LOOKOUT_ENABLED, true),
+  lookoutBase: (process.env.LOOKOUT_BASE || 'https://minsktrans.by/lookout_yard').replace(/\/+$/, ''),
+  lookoutTimeoutMs: numeric(process.env.LOOKOUT_TIMEOUT_MS, 20_000),
+  lookoutDelayMs: numeric(process.env.LOOKOUT_DELAY_MS, 400),
+  lookoutSessionTtlMs: numeric(process.env.LOOKOUT_SESSION_TTL_MS, 10 * 60_000),
+  lookoutStopToleranceMeters: numeric(process.env.LOOKOUT_STOP_TOLERANCE_METERS, 120),
+  lookoutMaxErrors: numeric(process.env.LOOKOUT_MAX_ERRORS, 10),
+
   // Геометрия.
   geometryFirstPassIntervalMs: numeric(process.env.GEOMETRY_FIRST_PASS_INTERVAL_MS, 30 * 60_000),
   geometryMinCompleteTraces: numeric(process.env.GEOMETRY_MIN_COMPLETE_TRACES, 2),

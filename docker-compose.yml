@@ -21,6 +21,10 @@ services:
       TRACE_FOCUS_SIZE: ${TRACE_FOCUS_SIZE:-8}
       TRACE_FOCUS_HOURS: ${TRACE_FOCUS_HOURS:-6}
       TRACE_RETENTION_DAYS: ${TRACE_RETENTION_DAYS:-14}
+      # Официальные треки маршрутов с minsktrans.by (/lookout_yard/Data/Track).
+      LOOKOUT_ENABLED: ${LOOKOUT_ENABLED:-true}
+      LOOKOUT_DELAY_MS: ${LOOKOUT_DELAY_MS:-400}
+      LOOKOUT_STOP_TOLERANCE_METERS: ${LOOKOUT_STOP_TOLERANCE_METERS:-120}
     volumes:
       - minsktrans-data:/data
     restart: unless-stopped

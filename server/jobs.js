@@ -22,8 +22,12 @@ import {
   buildAggregateGeometry,
   buildFirstPassGeometry,
   buildStraightLine,
+  haversineMeters,
+  simplifyLine,
   splitTrips,
+  validateLine,
 } from './geometry.js';
+import { fetchTrack } from './lookout.js';
 import {
   fetchGeoInfoMar,
   fetchSchedule,
@@ -609,6 +613,12 @@ export async function buildGeometry(db, mode = 'first-pass') {
 
   for (const variant of variants) {
     try {
+      // Официальный трек портала не перезаписываем ночной GPS-агрегацией.
+      if (variant.geometrySource === 'minsktrans_track') {
+        skipped += 1;
+        continue;
+      }
+
       const stops = stopsForVariant(db, variant.id);
       if (stops.length < 2) {
         skipped += 1;
@@ -706,12 +716,190 @@ export async function buildGeometry(db, mode = 'first-pass') {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Официальные треки маршрутов (minsktrans.by / lookout_yard)          */
+/* ------------------------------------------------------------------ */
+
+function orientTrackForStops(line, stops) {
+  if (!Array.isArray(line) || line.length < 2 || stops.length < 2) return null;
+
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  const firstPoint = [Number(first.lon), Number(first.lat)];
+  const lastPoint = [Number(last.lon), Number(last.lat)];
+
+  if (![...firstPoint, ...lastPoint].every((value) => Number.isFinite(value))) return null;
+
+  const forward =
+    haversineMeters(firstPoint, line[0]) +
+    haversineMeters(lastPoint, line[line.length - 1]);
+  const backward =
+    haversineMeters(firstPoint, line[line.length - 1]) +
+    haversineMeters(lastPoint, line[0]);
+
+  const oriented = backward < forward ? [...line].reverse() : [...line];
+  // Соединяем концы линии с остановками, чтобы не было визуального разрыва.
+  oriented[0] = firstPoint;
+  oriented[oriented.length - 1] = lastPoint;
+
+  return oriented;
+}
+
+/**
+ * Загружает официальную линию маршрута с minsktrans.by и сохраняет её
+ * для обоих направлений варианта. Источник — GPS-трек портала, а не
+ * ночная агрегация наших точек, поэтому версия сразу помечается stable.
+ */
+export async function syncTracks(db) {
+  if (!config.lookoutEnabled) return { disabled: true };
+
+  const routes = db
+    .prepare('SELECT id, mtype, numl FROM routes WHERE active = 1 ORDER BY mtype, numl')
+    .all();
+
+  if (!routes.length) return { routes: 0, variants: 0, updated: 0 };
+
+  let variants = 0;
+  let updated = 0;
+  let skipped = 0;
+  let notFound = 0;
+  let errors = 0;
+  let consecutiveErrors = 0;
+  const results = [];
+
+  for (const route of routes) {
+    let track = null;
+
+    try {
+      track = await fetchTrack(route.mtype, route.numl);
+    } catch (error) {
+      errors += 1;
+      consecutiveErrors += 1;
+      if (errors <= 10) {
+        log(`sync-tracks ${route.mtype}:${route.numl}: ${errorMessage(error)}`);
+      }
+      // Источник недоступен/блокирует — не ждём таймаут на каждый маршрут.
+      if (consecutiveErrors >= config.lookoutMaxErrors) {
+        log(`sync-tracks: остановлено после ${consecutiveErrors} ошибок подряд`);
+        break;
+      }
+      continue;
+    }
+
+    consecutiveErrors = 0;
+
+    if (!track) {
+      notFound += 1;
+      continue;
+    }
+
+    const baseLine = simplifyLine(track.line, config.geometrySimplifyMeters);
+    if (baseLine.length < 2) {
+      skipped += 1;
+      continue;
+    }
+
+    const routeVariants = db
+      .prepare(
+        `SELECT v.id, v.direction, v.headsign,
+                g.id AS geometryId, g.source AS source, g.geometry AS geometry
+           FROM route_variants v
+           LEFT JOIN geometry_versions g ON g.id = v.current_geometry_id
+          WHERE v.route_id = ?
+          ORDER BY v.direction`,
+      )
+      .all(route.id);
+
+    if (!routeVariants.length) {
+      notFound += 1;
+      continue;
+    }
+
+    for (const variant of routeVariants) {
+      variants += 1;
+      const stops = stopsForVariant(db, variant.id);
+
+      if (stops.length < 2) {
+        skipped += 1;
+        continue;
+      }
+
+      const oriented = orientTrackForStops(baseLine, stops);
+      if (!oriented) {
+        skipped += 1;
+        continue;
+      }
+
+      const isLoop = String(stops[0].stopId) === String(stops[stops.length - 1].stopId);
+      const validation = validateLine(oriented, stops, {
+        ...geometryOptions(),
+        stopToleranceMeters: Math.max(
+          config.geometryStopToleranceMeters,
+          config.lookoutStopToleranceMeters,
+        ),
+        allowLoop: isLoop || variant.direction === 2,
+      });
+
+      if (!validation.valid) {
+        skipped += 1;
+        if (results.length < 50) {
+          results.push({
+            route: `${route.mtype}:${route.numl}`,
+            direction: variant.direction,
+            skipped: validation.reason,
+            maxStopDistance: Math.round(validation.maxStopDistance || 0),
+          });
+        }
+        continue;
+      }
+
+      const geometry = JSON.stringify(oriented);
+      if (variant.source === 'minsktrans_track' && variant.geometry === geometry) {
+        continue;
+      }
+
+      transaction(db, () => {
+        insertGeometryVersion(
+          db,
+          variant.id,
+          {
+            line: oriented,
+            length: validation.length,
+            stats: {
+              source: 'lookout_yard',
+              trackPoints: track.line.length,
+              usedPoints: oriented.length,
+              maxStopDistance: Math.round(validation.maxStopDistance || 0),
+            },
+          },
+          'minsktrans_track',
+          'stable',
+          0.95,
+        );
+      });
+
+      updated += 1;
+      if (results.length < 50) {
+        results.push({
+          route: `${route.mtype}:${route.numl}`,
+          direction: variant.direction,
+          status: 'stable',
+          length: Math.round(validation.length),
+        });
+      }
+    }
+  }
+
+  return { routes: routes.length, variants, updated, skipped, notFound, errors, results };
+}
+
 export const jobRegistry = {
   'sync-stops': syncStops,
   'sync-vehicles': syncVehicles,
   'discover-routes': discoverRoutes,
   'sync-schedules': syncSchedules,
   'sync-operators': syncOperators,
+  'sync-tracks': syncTracks,
   'collect-traces': collectTraces,
   'cleanup-traces': cleanupTraces,
   'build-geometry-first-pass': (db) => buildGeometry(db, 'first-pass'),

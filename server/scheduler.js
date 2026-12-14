@@ -74,6 +74,9 @@ async function checkCalendar(db) {
   if (weekday === 'Sunday' && hour === 4 && minute === 30) {
     await runOncePerPeriod(db, 'sync-schedules', dateKey, true);
   }
+  if (weekday === 'Sunday' && hour === 5 && minute === 0) {
+    await runOncePerPeriod(db, 'sync-tracks', dateKey, true);
+  }
   if (weekday === 'Sunday' && hour === 5 && minute === 30) {
     await runOncePerPeriod(db, 'sync-operators', dateKey, true);
   }
@@ -93,6 +96,16 @@ async function bootstrap(db) {
     } catch (error) {
       log(`${job}: ${errorMessage(error)}`);
       break;
+    }
+  }
+
+  // Официальные треки дают готовую линию сразу, без ожидания GPS-агрегации.
+  if (config.lookoutEnabled) {
+    try {
+      const stats = await runJob(db, 'sync-tracks');
+      log(`sync-tracks: ${JSON.stringify(stats)}`);
+    } catch (error) {
+      log(`sync-tracks: ${errorMessage(error)}`);
     }
   }
 }
