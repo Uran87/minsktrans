@@ -24,6 +24,7 @@ import {
   buildFirstPassGeometry,
   buildStraightLine,
   haversineMeters,
+  lineLengthMeters,
   simplifyLine,
   splitTrips,
   validateLine,
@@ -737,18 +738,27 @@ function orientTrackForStops(line, stops) {
   const backward =
     haversineMeters(firstPoint, line[line.length - 1]) +
     haversineMeters(lastPoint, line[0]);
+  const endpointDistance = Math.min(forward, backward);
 
   const oriented = backward < forward ? [...line].reverse() : [...line];
   // Соединяем концы линии с остановками, чтобы не было визуального разрыва.
   oriented[0] = firstPoint;
   oriented[oriented.length - 1] = lastPoint;
 
-  return oriented;
+  return { line: oriented, endpointDistance };
 }
 
 function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
-  const result = { variants: 0, updated: 0, skipped: 0, notFound: 0, results: [] };
+  const result = {
+    variants: 0,
+    updated: 0,
+    skipped: 0,
+    unchanged: 0,
+    notFound: 0,
+    results: [],
+  };
   const routeLabel = `${route.mtype}:${route.numl}`;
+  const official = origin === 'lookout_yard' || origin === 'lookout_snapshot';
 
   if (!Array.isArray(rawLine) || rawLine.length < 2) {
     result.skipped += 1;
@@ -786,9 +796,28 @@ function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
       continue;
     }
 
-    const oriented = orientTrackForStops(baseLine, stops);
-    if (!oriented) {
+    const orientedResult = orientTrackForStops(baseLine, stops);
+    if (!orientedResult) {
       result.skipped += 1;
+      continue;
+    }
+
+    const oriented = orientedResult.line;
+
+    // Для официального трека остановки могут быть с другого направления/варианта
+    // (портал отдаёт одну линию на маршрут, а не на каждое расписание). Поэтому
+    // строгую проверку по остановкам не применяем — только отсекаем явно чужой
+    // трек, у которого не совпадают даже конечные остановки.
+    if (official && orientedResult.endpointDistance > 2000) {
+      result.skipped += 1;
+      if (result.results.length < 50) {
+        result.results.push({
+          route: routeLabel,
+          direction: variant.direction,
+          skipped: 'endpoint-too-far',
+          endpointDistance: Math.round(orientedResult.endpointDistance),
+        });
+      }
       continue;
     }
 
@@ -802,7 +831,7 @@ function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
       allowLoop: isLoop || variant.direction === 2,
     });
 
-    if (!validation.valid) {
+    if (!official && !validation.valid) {
       result.skipped += 1;
       if (result.results.length < 50) {
         result.results.push({
@@ -817,8 +846,13 @@ function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
 
     const geometry = JSON.stringify(oriented);
     if (variant.source === 'minsktrans_track' && variant.geometry === geometry) {
+      result.unchanged += 1;
       continue;
     }
+
+    const length = Number.isFinite(validation.length)
+      ? validation.length
+      : lineLengthMeters(oriented);
 
     transaction(db, () => {
       insertGeometryVersion(
@@ -826,12 +860,14 @@ function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
         variant.id,
         {
           line: oriented,
-          length: validation.length,
+          length,
           stats: {
             source: origin,
             trackPoints: rawLine.length,
             usedPoints: oriented.length,
             maxStopDistance: Math.round(validation.maxStopDistance || 0),
+            endpointDistance: Math.round(orientedResult.endpointDistance),
+            validation: validation.valid ? 'ok' : validation.reason,
           },
         },
         'minsktrans_track',
@@ -846,7 +882,7 @@ function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
         route: routeLabel,
         direction: variant.direction,
         status: 'stable',
-        length: Math.round(validation.length),
+        length: Math.round(length),
       });
     }
   }
@@ -873,6 +909,7 @@ export async function syncTracks(db) {
   let variants = 0;
   let updated = 0;
   let skipped = 0;
+  let unchanged = 0;
   let notFound = 0;
   let errors = 0;
   let consecutiveErrors = 0;
@@ -917,6 +954,7 @@ export async function syncTracks(db) {
     variants += applied.variants;
     updated += applied.updated;
     skipped += applied.skipped;
+    unchanged += applied.unchanged;
     notFound += applied.notFound;
 
     for (const item of applied.results) {
@@ -924,7 +962,16 @@ export async function syncTracks(db) {
     }
   }
 
-  return { routes: routes.length, variants, updated, skipped, notFound, errors, results };
+  return {
+    routes: routes.length,
+    variants,
+    updated,
+    skipped,
+    unchanged,
+    notFound,
+    errors,
+    results,
+  };
 }
 
 /**
@@ -960,6 +1007,7 @@ export async function importTracks(db) {
   let variants = 0;
   let updated = 0;
   let skipped = 0;
+  let unchanged = 0;
   let notFound = 0;
   const results = [];
 
@@ -987,6 +1035,7 @@ export async function importTracks(db) {
     variants += applied.variants;
     updated += applied.updated;
     skipped += applied.skipped;
+    unchanged += applied.unchanged;
     notFound += applied.notFound;
 
     for (const item of applied.results) {
@@ -1003,6 +1052,7 @@ export async function importTracks(db) {
     variants,
     updated,
     skipped,
+    unchanged,
     notFound,
     results,
   };
