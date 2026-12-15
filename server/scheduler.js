@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { config } from './config.js';
 import { getMeta, setMeta } from './db.js';
 import { runJob } from './jobs.js';
@@ -100,21 +101,48 @@ async function bootstrap(db) {
   }
 
   // Официальные треки дают готовую линию сразу, без ожидания GPS-агрегации.
+  // Если в образе есть офлайн-снимок — импортируем его (не нужен доступ к сайту).
   if (config.lookoutEnabled) {
+    const job = fs.existsSync(config.tracksFile) ? 'import-tracks' : 'sync-tracks';
     try {
-      const stats = await runJob(db, 'sync-tracks');
-      log(`sync-tracks: ${JSON.stringify(stats)}`);
+      const stats = await runJob(db, job);
+      log(`${job}: ${JSON.stringify(stats)}`);
     } catch (error) {
-      log(`sync-tracks: ${errorMessage(error)}`);
+      log(`${job}: ${errorMessage(error)}`);
     }
   }
 }
 
-/** Догоняем официальные треки, если в базе есть варианты без них. */
+/** Снимок треков новее того, что уже импортировали в базу? */
+function hasFreshTrackSnapshot(db) {
+  if (!fs.existsSync(config.tracksFile)) return false;
+
+  try {
+    const payload = JSON.parse(fs.readFileSync(config.tracksFile, 'utf8'));
+    const generatedAt = String(payload?.generatedAt || '');
+    const importedAt = String(getMeta(db, 'tracks_snapshot_generated_at') || '');
+
+    if (!generatedAt) return !importedAt;
+    return generatedAt !== importedAt;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * При старте: импортируем обновлённый офлайн-снимок, если он есть,
+ * иначе догоняем официальные треки онлайн (если в базе есть варианты без них).
+ */
 function trackCatchup(db) {
   if (stopped) return;
 
   try {
+    if (hasFreshTrackSnapshot(db)) {
+      log('import-tracks: найден новый снимок треков — импортирую');
+      guard(db, 'import-tracks').catch(() => {});
+      return;
+    }
+
     const missing = db
       .prepare(
         `SELECT COUNT(*) AS count
@@ -130,7 +158,7 @@ function trackCatchup(db) {
     log(`sync-tracks: ${missing.count} вариантов без официального трека — запускаю`);
     guard(db, 'sync-tracks').catch(() => {});
   } catch (error) {
-    log(`sync-tracks startup: ${errorMessage(error)}`);
+    log(`trackCatchup: ${errorMessage(error)}`);
   }
 }
 

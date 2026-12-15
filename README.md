@@ -359,6 +359,19 @@ Backend также кэширует live-ответы на несколько с
   после старта API, если есть варианты без официального трека; далее по воскресеньям в 05:00;
   вручную — `node server/cli.js sync-tracks`. Отключается `LOOKOUT_ENABLED=false`.
   Источник официальный, но недокументированный: используйте с учётом правил сайта и не снижайте паузу.
+- **Офлайн-снимок треков**: если на проде нет доступа к `minsktrans.by`, треки можно принести файлом.
+  На машине с интернетом: `npm run tracks:snapshot` — скрипт получает список маршрутов
+  (`/Data/RouteList`) и треки, сохраняет `server/data/route-tracks.json` (≈340 маршрутов, ~370 КБ).
+  Файл коммитится и попадает в образ; при старте API job `import-tracks` сам импортирует его
+  (метка `tracks_snapshot_generated_at` в `meta` не даёт импортировать повторно).
+  Обновить без пересборки:
+  ```bash
+  docker compose cp server api:/app/server
+  docker compose cp route-tracks.json api:/data/route-tracks.json
+  docker compose exec api node server/cli.js import-tracks
+  ```
+  Если файл лежит в `/data/route-tracks.json`, он имеет приоритет над встроенным в образ;
+  путь можно задать через `TRACKS_FILE`.
 - **SQLite**: файл в Docker-volume `/data/minsktrans.db`, режим WAL. Схема создаётся автоматически при старте.
 - **Проверка геометрии без внешнего API**: `npm run seed:dev` создаёт синтетический маршрут,
   GPS-треки и прогоняет first-pass + weekly-aggregate.

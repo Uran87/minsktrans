@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { config } from './config.js';
 import {
   finishRun,
@@ -745,6 +746,114 @@ function orientTrackForStops(line, stops) {
   return oriented;
 }
 
+function applyTrackToRoute(db, route, rawLine, origin = 'lookout_yard') {
+  const result = { variants: 0, updated: 0, skipped: 0, notFound: 0, results: [] };
+  const routeLabel = `${route.mtype}:${route.numl}`;
+
+  if (!Array.isArray(rawLine) || rawLine.length < 2) {
+    result.skipped += 1;
+    return result;
+  }
+
+  const baseLine = simplifyLine(rawLine, config.geometrySimplifyMeters);
+  if (baseLine.length < 2) {
+    result.skipped += 1;
+    return result;
+  }
+
+  const routeVariants = db
+    .prepare(
+      `SELECT v.id, v.direction, v.headsign,
+              g.id AS geometryId, g.source AS source, g.geometry AS geometry
+         FROM route_variants v
+         LEFT JOIN geometry_versions g ON g.id = v.current_geometry_id
+        WHERE v.route_id = ?
+        ORDER BY v.direction`,
+    )
+    .all(route.id);
+
+  if (!routeVariants.length) {
+    result.notFound += 1;
+    return result;
+  }
+
+  for (const variant of routeVariants) {
+    result.variants += 1;
+    const stops = stopsForVariant(db, variant.id);
+
+    if (stops.length < 2) {
+      result.skipped += 1;
+      continue;
+    }
+
+    const oriented = orientTrackForStops(baseLine, stops);
+    if (!oriented) {
+      result.skipped += 1;
+      continue;
+    }
+
+    const isLoop = String(stops[0].stopId) === String(stops[stops.length - 1].stopId);
+    const validation = validateLine(oriented, stops, {
+      ...geometryOptions(),
+      stopToleranceMeters: Math.max(
+        config.geometryStopToleranceMeters,
+        config.lookoutStopToleranceMeters,
+      ),
+      allowLoop: isLoop || variant.direction === 2,
+    });
+
+    if (!validation.valid) {
+      result.skipped += 1;
+      if (result.results.length < 50) {
+        result.results.push({
+          route: routeLabel,
+          direction: variant.direction,
+          skipped: validation.reason,
+          maxStopDistance: Math.round(validation.maxStopDistance || 0),
+        });
+      }
+      continue;
+    }
+
+    const geometry = JSON.stringify(oriented);
+    if (variant.source === 'minsktrans_track' && variant.geometry === geometry) {
+      continue;
+    }
+
+    transaction(db, () => {
+      insertGeometryVersion(
+        db,
+        variant.id,
+        {
+          line: oriented,
+          length: validation.length,
+          stats: {
+            source: origin,
+            trackPoints: rawLine.length,
+            usedPoints: oriented.length,
+            maxStopDistance: Math.round(validation.maxStopDistance || 0),
+          },
+        },
+        'minsktrans_track',
+        'stable',
+        0.95,
+      );
+    });
+
+    result.updated += 1;
+    if (result.results.length < 50) {
+      result.results.push({
+        route: routeLabel,
+        direction: variant.direction,
+        status: 'stable',
+        length: Math.round(validation.length),
+      });
+    }
+  }
+
+  return result;
+}
+
 /**
  * Загружает официальную линию маршрута с minsktrans.by и сохраняет её
  * для обоих направлений варианта. Источник — GPS-трек портала, а не
@@ -804,104 +913,99 @@ export async function syncTracks(db) {
       continue;
     }
 
-    const baseLine = simplifyLine(track.line, config.geometrySimplifyMeters);
-    if (baseLine.length < 2) {
-      skipped += 1;
-      continue;
-    }
+    const applied = applyTrackToRoute(db, route, track.line, 'lookout_yard');
+    variants += applied.variants;
+    updated += applied.updated;
+    skipped += applied.skipped;
+    notFound += applied.notFound;
 
-    const routeVariants = db
-      .prepare(
-        `SELECT v.id, v.direction, v.headsign,
-                g.id AS geometryId, g.source AS source, g.geometry AS geometry
-           FROM route_variants v
-           LEFT JOIN geometry_versions g ON g.id = v.current_geometry_id
-          WHERE v.route_id = ?
-          ORDER BY v.direction`,
-      )
-      .all(route.id);
-
-    if (!routeVariants.length) {
-      notFound += 1;
-      continue;
-    }
-
-    for (const variant of routeVariants) {
-      variants += 1;
-      const stops = stopsForVariant(db, variant.id);
-
-      if (stops.length < 2) {
-        skipped += 1;
-        continue;
-      }
-
-      const oriented = orientTrackForStops(baseLine, stops);
-      if (!oriented) {
-        skipped += 1;
-        continue;
-      }
-
-      const isLoop = String(stops[0].stopId) === String(stops[stops.length - 1].stopId);
-      const validation = validateLine(oriented, stops, {
-        ...geometryOptions(),
-        stopToleranceMeters: Math.max(
-          config.geometryStopToleranceMeters,
-          config.lookoutStopToleranceMeters,
-        ),
-        allowLoop: isLoop || variant.direction === 2,
-      });
-
-      if (!validation.valid) {
-        skipped += 1;
-        if (results.length < 50) {
-          results.push({
-            route: `${route.mtype}:${route.numl}`,
-            direction: variant.direction,
-            skipped: validation.reason,
-            maxStopDistance: Math.round(validation.maxStopDistance || 0),
-          });
-        }
-        continue;
-      }
-
-      const geometry = JSON.stringify(oriented);
-      if (variant.source === 'minsktrans_track' && variant.geometry === geometry) {
-        continue;
-      }
-
-      transaction(db, () => {
-        insertGeometryVersion(
-          db,
-          variant.id,
-          {
-            line: oriented,
-            length: validation.length,
-            stats: {
-              source: 'lookout_yard',
-              trackPoints: track.line.length,
-              usedPoints: oriented.length,
-              maxStopDistance: Math.round(validation.maxStopDistance || 0),
-            },
-          },
-          'minsktrans_track',
-          'stable',
-          0.95,
-        );
-      });
-
-      updated += 1;
-      if (results.length < 50) {
-        results.push({
-          route: `${route.mtype}:${route.numl}`,
-          direction: variant.direction,
-          status: 'stable',
-          length: Math.round(validation.length),
-        });
-      }
+    for (const item of applied.results) {
+      if (results.length < 50) results.push(item);
     }
   }
 
   return { routes: routes.length, variants, updated, skipped, notFound, errors, results };
+}
+
+/**
+ * Импорт треков из офлайн-снимка (JSON): не требует доступа к minsktrans.by.
+ * Формат: { generatedAt, routes: { "bus:1": { mtype, numl, line }, ... } }.
+ */
+export async function importTracks(db) {
+  const file = config.tracksFile;
+
+  if (!fs.existsSync(file)) {
+    throw new Error(`Файл треков не найден: ${file}`);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`Не удалось прочитать ${file}: ${errorMessage(error)}`);
+  }
+
+  const entries = Array.isArray(payload?.routes)
+    ? payload.routes
+    : payload?.routes && typeof payload.routes === 'object'
+      ? Object.values(payload.routes)
+      : [];
+
+  if (!entries.length) {
+    return { file, generatedAt: payload?.generatedAt || null, routes: 0, variants: 0, updated: 0 };
+  }
+
+  log(`import-tracks: ${file}, маршрутов ${entries.length}`);
+
+  let variants = 0;
+  let updated = 0;
+  let skipped = 0;
+  let notFound = 0;
+  const results = [];
+
+  const findRoute = db.prepare(
+    'SELECT id, mtype, numl FROM routes WHERE active = 1 AND mtype = ? AND numl = ?',
+  );
+
+  for (const entry of entries) {
+    const mtype = String(entry?.mtype ?? '').trim();
+    const numl = String(entry?.numl ?? '').trim();
+    const line = Array.isArray(entry?.line) ? entry.line : [];
+
+    if (!mtype || !numl || line.length < 2) {
+      skipped += 1;
+      continue;
+    }
+
+    const route = findRoute.get(mtype, numl);
+    if (!route) {
+      notFound += 1;
+      continue;
+    }
+
+    const applied = applyTrackToRoute(db, route, line, 'lookout_snapshot');
+    variants += applied.variants;
+    updated += applied.updated;
+    skipped += applied.skipped;
+    notFound += applied.notFound;
+
+    for (const item of applied.results) {
+      if (results.length < 50) results.push(item);
+    }
+  }
+
+  setMeta(db, 'tracks_snapshot_generated_at', String(payload?.generatedAt || nowIso()));
+
+  return {
+    file,
+    generatedAt: payload?.generatedAt || null,
+    routes: entries.length,
+    variants,
+    updated,
+    skipped,
+    notFound,
+    results,
+  };
 }
 
 export const jobRegistry = {
@@ -911,6 +1015,7 @@ export const jobRegistry = {
   'sync-schedules': syncSchedules,
   'sync-operators': syncOperators,
   'sync-tracks': syncTracks,
+  'import-tracks': importTracks,
   'collect-traces': collectTraces,
   'cleanup-traces': cleanupTraces,
   'build-geometry-first-pass': (db) => buildGeometry(db, 'first-pass'),

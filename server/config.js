@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 function numeric(value, fallback) {
@@ -11,6 +12,11 @@ function boolean(value, fallback) {
 }
 
 const dataDir = process.env.DATA_DIR || path.resolve(process.cwd(), 'data');
+const runtimeTracksFile = path.join(dataDir, 'route-tracks.json');
+const bundledTracksFile = path.resolve(process.cwd(), 'server/data/route-tracks.json');
+const tracksFile =
+  process.env.TRACKS_FILE ||
+  (fs.existsSync(runtimeTracksFile) ? runtimeTracksFile : bundledTracksFile);
 
 export const config = {
   apiOrigin: (process.env.API_ORIGIN || 'http://194.158.195.62:41290').replace(/\/+$/, ''),
@@ -46,6 +52,7 @@ export const config = {
   lookoutSessionTtlMs: numeric(process.env.LOOKOUT_SESSION_TTL_MS, 10 * 60_000),
   lookoutStopToleranceMeters: numeric(process.env.LOOKOUT_STOP_TOLERANCE_METERS, 120),
   lookoutMaxErrors: numeric(process.env.LOOKOUT_MAX_ERRORS, 10),
+  tracksFile,
 
   // Геометрия.
   geometryFirstPassIntervalMs: numeric(process.env.GEOMETRY_FIRST_PASS_INTERVAL_MS, 30 * 60_000),

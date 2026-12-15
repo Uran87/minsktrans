@@ -12,7 +12,8 @@
     "worker": "node --env-file-if-exists=.env server/cli.js",
     "sync": "node --env-file-if-exists=.env server/cli.js bootstrap",
     "status": "node --env-file-if-exists=.env server/cli.js status",
-    "seed:dev": "node server/dev-seed.js"
+    "seed:dev": "node server/dev-seed.js",
+    "tracks:snapshot": "node --env-file-if-exists=.env scripts/tracks-snapshot.mjs"
   },
   "engines": {
     "node": ">=20.19.0"

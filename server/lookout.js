@@ -145,12 +145,11 @@ async function getSession(force = false) {
   return session;
 }
 
-async function requestTrack(current, transport, route) {
+async function requestService(current, action, params = {}) {
   return schedule(async () => {
     const body = new URLSearchParams({
       p: 'minsk',
-      tt: String(transport),
-      r: String(route),
+      ...params,
       __RequestVerificationToken: current.token,
     });
 
@@ -165,7 +164,7 @@ async function requestTrack(current, transport, route) {
 
     if (current.cookie) headers.Cookie = current.cookie;
 
-    const response = await fetchWithTimeout(`${baseUrl()}/Data/Track`, {
+    const response = await fetchWithTimeout(`${baseUrl()}/Data/${action}`, {
       method: 'POST',
       headers,
       body,
@@ -187,6 +186,21 @@ async function requestTrack(current, transport, route) {
       throw new LookoutError('Ответ не является JSON', true);
     }
   });
+}
+
+async function withRetrySession(action, params) {
+  let current = await getSession();
+
+  try {
+    return await requestService(current, action, params);
+  } catch (error) {
+    if (!error?.retryable) throw error;
+
+    // Сессия/токен могли истечь — обновляем и пробуем ещё раз.
+    session = null;
+    current = await getSession(true);
+    return requestService(current, action, params);
+  }
 }
 
 function parsePoints(payload) {
@@ -221,22 +235,37 @@ function parsePoints(payload) {
 export async function fetchTrack(transport, route) {
   if (!config.lookoutEnabled) return null;
 
-  let current = await getSession();
+  const payload = await withRetrySession('Track', {
+    tt: String(transport),
+    r: String(route),
+  });
+  const line = parsePoints(payload);
+  return line ? { line } : null;
+}
 
-  try {
-    const payload = await requestTrack(current, transport, route);
-    const line = parsePoints(payload);
-    return line ? { line } : null;
-  } catch (error) {
-    if (!error?.retryable) throw error;
+/**
+ * Список маршрутов портала для типа транспорта:
+ * [{ numl, name }, ...]. Используется для снятия офлайн-снимка треков.
+ */
+export async function fetchRouteList(transport) {
+  if (!config.lookoutEnabled) return [];
 
-    // Сессия/токен могли истечь — обновляем и пробуем ещё раз.
-    session = null;
-    current = await getSession(true);
-    const payload = await requestTrack(current, transport, route);
-    const line = parsePoints(payload);
-    return line ? { line } : null;
+  const payload = await withRetrySession('RouteList', { tt: String(transport) });
+  const routes = Array.isArray(payload?.Routes) ? payload.Routes : [];
+  const result = [];
+  const seen = new Set();
+
+  for (const item of routes) {
+    const numl = String(item?.Number ?? item?.number ?? '').trim();
+    if (!numl || seen.has(numl)) continue;
+    seen.add(numl);
+    result.push({
+      numl,
+      name: String(item?.Name ?? item?.name ?? '').trim(),
+    });
   }
+
+  return result;
 }
 
 export function resetLookoutSession() {
