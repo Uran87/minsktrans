@@ -181,6 +181,8 @@ npm run preview
 
 Backend также кэширует live-ответы на несколько секунд, чтобы не дёргать внешний API
 на каждый запрос браузера. CORS-политика внешнего API при этом не важна.
+Собственный backend CORS-заголовки не отдаёт: SPA и API находятся на одном origin,
+а сторонним сайтам незачем напрямую читать API или использовать прокси.
 
 ## API
 
@@ -209,7 +211,7 @@ Backend также кэширует live-ответы на несколько с
 
 | Метод | Endpoint | Назначение |
 |---|---|---|
-| GET | `/api/health` | состояние, счётчики таблиц, список задач |
+| GET | `/api/health` | краткий статус и счётчики (`stops`, `routes`, `variants`) |
 | GET | `/api/live/vehicles?transport=all` | все ТС всех типов со всех маршрутов |
 | GET | `/api/routes?transport=&q=` | сохранённые маршруты и статус геометрии |
 | GET | `/api/routes/{id}` | маршрут, направления, перевозчики |
@@ -375,6 +377,32 @@ Backend также кэширует live-ответы на несколько с
 - **SQLite**: файл в Docker-volume `/data/minsktrans.db`, режим WAL. Схема создаётся автоматически при старте.
 - **Проверка геометрии без внешнего API**: `npm run seed:dev` создаёт синтетический маршрут,
   GPS-треки и прогоняет first-pass + weekly-aggregate.
+
+## Безопасность
+
+- **Прокси `/api/v1/*` — только белый список read-only методов**: `geoinfomar`, `stops`,
+  `vehicleState`, `scheduleDay`, `scoreboard`. Лишние параметры запроса отбрасываются,
+  остальные пути возвращают 404. Разрешён только `GET`.
+- **Кэш ответов внешнего API ограничен**: максимум 400 записей, TTL `LIVE_CACHE_MS`,
+  ответ больше 8 МБ отклоняется, просроченные записи чистятся раз в минуту.
+- **Без CORS `*`**: backend не отдаёт `Access-Control-Allow-*`; SPA работает same-origin.
+- **`/api/health` минимальный**: `status`, `uptimeSec` и счётчики таблиц — без пути к БД,
+  списка job’ов и live-статусов.
+- **Rate limiting в nginx**: 20 r/s (burst 40) на `/api/` и `/mtrans/api/`, 5 r/s (burst 10)
+  на `/mtrans/api/v1/` и `/api/v1/`; при работе за внешним Angie настройте также лимиты
+  по реальному IP клиента на фронте (в контейнере `$binary_remote_addr` — это IP прокси).
+- **Security-заголовки** вынесены в `docker/nginx-security-headers.conf` и подключены в каждый
+  location с собственным `add_header`: CSP, `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, `Permissions-Policy`, HSTS. CSP разрешает тайлы только с
+  `api.maps.by` и `nipd.by`.
+- **Docker**: у `api` включены `read_only`, `tmpfs /tmp`, `cap_drop: ALL`,
+  `no-new-privileges`, лимит памяти и ротация логов; у `web` — `no-new-privileges`,
+  лимит памяти и ротация логов. Исходящий HTTP к внешнему API (`API_ORIGIN`) лучше
+  заменить на HTTPS/туннель, если провайдер это поддерживает.
+- **Публичность**: репозиторий и `server/data/route-tracks.json` сейчас публичны; ключ
+  `maps.by` находится в клиентском коде и виден в DevTools. Если это нежелательно —
+  сделайте репозиторий приватным, уберите дефолтный `API_ORIGIN` из документации/конфигов,
+  ограничьте ключ по домену или проксируйте тайлы через backend.
 
 ## Если API доступен на другом порту
 

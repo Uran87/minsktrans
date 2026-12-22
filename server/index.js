@@ -2,17 +2,48 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { config } from './config.js';
 import { openDatabase } from './db.js';
-import { jobRegistry, runJob } from './jobs.js';
-import { getLiveSnapshot, getAllLiveSnapshot, getLiveSummary, startLivePoller, stopLivePoller } from './live.js';
+import { runJob } from './jobs.js';
+import { getLiveSnapshot, getAllLiveSnapshot, startLivePoller, stopLivePoller } from './live.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { errorMessage } from './util.js';
 
 const startedAt = Date.now();
 const liveCache = new Map();
 
+const LIVE_CACHE_MAX_ENTRIES = 400;
+const MAX_UPSTREAM_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Прокси наружу отдаёт только эти read-only методы внешнего API.
+ * Параметры запроса тоже фильтруются — лишние в upstream не уходят.
+ */
+const UPSTREAM_ALLOWLIST = {
+  '/api/v1/geoinfomar': ['transport', 'route'],
+  '/api/v1/stops': [],
+  '/api/v1/vehicleState': ['id'],
+  '/api/v1/scheduleDay': ['transport', 'route'],
+  '/api/v1/scoreboard': ['idStop', 'txt'],
+};
+
 function log(...args) {
   console.log('[api]', ...args);
 }
+
+function cacheSet(key, value) {
+  if (!liveCache.has(key) && liveCache.size >= LIVE_CACHE_MAX_ENTRIES) {
+    const oldestKey = liveCache.keys().next().value;
+    if (oldestKey !== undefined) liveCache.delete(oldestKey);
+  }
+  liveCache.set(key, value);
+}
+
+const cacheCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [key, value] of liveCache) {
+    if (value.expires <= now) liveCache.delete(key);
+  }
+}, 60_000);
+cacheCleanupTimer.unref?.();
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -20,9 +51,6 @@ function sendJson(res, status, payload) {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
   });
   res.end(body);
 }
@@ -38,8 +66,8 @@ function parseDirection(value) {
 }
 
 function routeList(db, url) {
-  const transport = (url.searchParams.get('transport') || '').trim();
-  const search = (url.searchParams.get('q') || '').trim();
+  const transport = (url.searchParams.get('transport') || '').trim().slice(0, 32);
+  const search = (url.searchParams.get('q') || '').trim().slice(0, 100);
 
   let sql = `
     SELECT r.id, r.mtype, r.numl, r.name, r.active, r.updated_at AS updatedAt,
@@ -197,25 +225,47 @@ function cachedFetch(url) {
   })
     .then(async (response) => {
       const body = Buffer.from(await response.arrayBuffer());
+      if (body.length > MAX_UPSTREAM_BYTES) {
+        throw new Error('upstream response too large');
+      }
+
       const result = {
         status: response.status,
         contentType: response.headers.get('content-type') || 'application/json; charset=utf-8',
         body,
       };
       if (response.ok) {
-        liveCache.set(url, { expires: now + config.liveCacheMs, result });
+        cacheSet(url, { expires: now + config.liveCacheMs, result });
       }
       return result;
     })
     .finally(() => clearTimeout(timer));
 
-  liveCache.set(url, { expires: now + 1_000, promise });
+  cacheSet(url, { expires: now + 1_000, promise });
   return promise;
 }
 
+function buildUpstreamTarget(url) {
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const allowedParams = UPSTREAM_ALLOWLIST[pathname];
+  if (!allowedParams) return null;
+
+  const params = new URLSearchParams();
+  for (const key of allowedParams) {
+    const value = url.searchParams.get(key);
+    if (value !== null && value !== '') params.set(key, value);
+  }
+
+  const query = params.toString();
+  return `${config.apiOrigin}${pathname}${query ? `?${query}` : ''}`;
+}
+
 async function proxyUpstream(req, res, url) {
-  const targetPath = `/api${url.pathname.slice('/api'.length)}${url.search}`;
-  const target = `${config.apiOrigin}${targetPath}`;
+  const target = buildUpstreamTarget(url);
+  if (!target) {
+    sendError(res, 404, 'Не найдено');
+    return;
+  }
 
   try {
     const cached = liveCache.get(target);
@@ -231,22 +281,23 @@ async function proxyUpstream(req, res, url) {
       'Content-Type': result.contentType,
       'Content-Length': result.body.length,
       'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
     });
     res.end(result.body);
   } catch (error) {
-    sendError(res, 502, `Не удалось получить данные из API: ${errorMessage(error)}`);
+    log('proxy error', errorMessage(error));
+    sendError(res, 502, 'Не удалось получить данные из API');
   }
 }
 
 async function handle(db, req, res) {
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    });
+    res.writeHead(204);
     res.end();
+    return;
+  }
+
+  if (req.method !== 'GET') {
+    sendError(res, 405, 'Метод не поддерживается');
     return;
   }
 
@@ -257,22 +308,15 @@ async function handle(db, req, res) {
     const stops = db.prepare('SELECT COUNT(*) AS count FROM stops').get();
     const routes = db.prepare('SELECT COUNT(*) AS count FROM routes').get();
     const variants = db.prepare('SELECT COUNT(*) AS count FROM route_variants').get();
-    const geometry = db.prepare('SELECT COUNT(*) AS count FROM geometry_versions').get();
-    const samples = db.prepare('SELECT COUNT(*) AS count FROM gps_samples').get();
 
     sendJson(res, 200, {
       status: 'ok',
       uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-      database: config.dbFile,
       counts: {
         stops: Number(stops.count),
         routes: Number(routes.count),
         variants: Number(variants.count),
-        geometryVersions: Number(geometry.count),
-        gpsSamples: Number(samples.count),
       },
-      live: getLiveSummary(),
-      jobs: Object.keys(jobRegistry),
     });
     return;
   }
@@ -293,7 +337,8 @@ async function handle(db, req, res) {
 
       sendJson(res, 200, await getLiveSnapshot(db, transport));
     } catch (error) {
-      sendError(res, 502, errorMessage(error));
+      log('live error', errorMessage(error));
+      sendError(res, 502, 'Не удалось получить данные о транспорте');
     }
     return;
   }
@@ -370,8 +415,9 @@ async function handle(db, req, res) {
   }
 
   if (path === '/api/stops') {
-    const search = (url.searchParams.get('q') || '').trim();
-    const limit = Math.min(5_000, Math.max(1, Number(url.searchParams.get('limit')) || 5_000));
+    const search = (url.searchParams.get('q') || '').trim().slice(0, 100);
+    const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
+    const limit = Math.min(5_000, Math.max(1, Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 5_000));
     let sql = 'SELECT stop_id AS stopId, name, name_ru AS nameRu, name_by AS nameBy, name_en AS nameEn, lat, lon, active FROM stops WHERE active = 1';
     const params = [];
     if (search) {
@@ -413,7 +459,7 @@ export function createApiServer(db) {
   return http.createServer((req, res) => {
     handle(db, req, res).catch((error) => {
       log('request error', errorMessage(error));
-      if (!res.headersSent) sendError(res, 500, errorMessage(error));
+      if (!res.headersSent) sendError(res, 500, 'Внутренняя ошибка сервера');
       else res.end();
     });
   });

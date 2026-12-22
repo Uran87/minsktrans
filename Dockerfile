@@ -56,6 +56,9 @@ FROM nginx:1.27-alpine AS runtime
 # Адрес API подставляется в nginx.conf при старте контейнера (envsubst).
 ENV API_ORIGIN=http://194.158.195.62:41290
 
+RUN mkdir -p /etc/nginx/snippets
+COPY docker/nginx-security-headers.conf /etc/nginx/snippets/security-headers.conf
+COPY docker/nginx-api-proxy.conf /etc/nginx/snippets/api-proxy.conf
 COPY docker/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 
