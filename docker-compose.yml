@@ -31,6 +31,9 @@ services:
       LOOKOUT_STOP_TOLERANCE_METERS: ${LOOKOUT_STOP_TOLERANCE_METERS:-120}
     volumes:
       - minsktrans-data:/data
+    depends_on:
+      api-init:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp
@@ -52,6 +55,29 @@ services:
       start_period: 15s
       retries: 3
 
+  # Одноразовая миграция прав на том /data для перехода на USER node:
+  # старые файлы SQLite могли быть созданы от root. api запускается только
+  # после успешного завершения api-init; сам api работает от node.
+  api-init:
+    image: minsktrans-api:latest
+    container_name: minsktrans-api-init
+    user: "0:0"
+    entrypoint: ["chown", "-R", "node:node", "/data"]
+    command: []
+    volumes:
+      - minsktrans-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    healthcheck:
+      disable: true
+    restart: "no"
+
   web:
     build:
       context: .
@@ -68,28 +94,23 @@ services:
     container_name: minsktrans-live
     environment:
       HOME_PAGE: ${HOME_PAGE:-https://nipd.by/mtrans/}
-      # Подсеть доверенного прокси для set_real_ip_from (Angie/шлюз Docker).
-      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-172.16.0.0/12}
+      # Точный адрес/CIDR доверенного reverse-proxy (Angie/шлюз Docker), например
+      # 172.23.0.1/32. Пусто — X-Forwarded-For игнорируется, лимиты считаются
+      # по IP, который видит nginx (за прокси это будет общий IP прокси).
+      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-}
     volumes:
       - minsktrans-cache:/var/cache/nginx
     ports:
-      - "${APP_PORT:-8080}:80"
+      - "${APP_PORT:-8080}:8080"
     depends_on:
       api:
         condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp
-      - /var/run
-      - /etc/nginx/conf.d
+      - /etc/nginx/conf.d:mode=1777
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
-      - NET_BIND_SERVICE
-      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

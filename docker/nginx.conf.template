@@ -1,5 +1,5 @@
-# Rate limiting. Внешний Angie должен передавать X-Forwarded-For;
-# реальный IP берётся только из доверенной подсети (TRUSTED_PROXY_CIDR).
+# Rate limiting. X-Forwarded-For учитывается только для адресов из
+# TRUSTED_PROXY_CIDR (иначе настоящим клиентом считается сам прокси).
 limit_req_zone $binary_remote_addr zone=api_general:10m rate=20r/s;
 limit_conn_zone $binary_remote_addr zone=api_conn:10m;
 limit_req_zone $binary_remote_addr zone=api_strict:10m rate=5r/s;
@@ -10,8 +10,8 @@ proxy_cache_path /var/cache/nginx/mapsby levels=1:2 keys_zone=mapsby:16m
                  max_size=128m inactive=14d use_temp_path=off;
 
 server {
-    listen 80;
-    listen [::]:80;
+    listen 8080;
+    listen [::]:8080;
     server_name _;
 
     root /usr/share/nginx/html;
@@ -20,12 +20,10 @@ server {
     server_tokens off;
     charset utf-8;
 
-    # Доверяем X-Forwarded-For только прокси из этой подсети (Angie/шлюз Docker).
-    # В Docker default bridge — 172.16.0.0/12; при другой схеме задайте
-    # TRUSTED_PROXY_CIDR (например, IP Angie) в окружении web-контейнера.
-    set_real_ip_from ${TRUSTED_PROXY_CIDR};
-    real_ip_header X-Forwarded-For;
-    real_ip_recursive on;
+    # Доверенный reverse-proxy (set_real_ip_from/real_ip_header/real_ip_recursive)
+    # генерируется entrypoint-скриптом из TRUSTED_PROXY_CIDR в /tmp/realip.inc.
+    # Пустой список — X-Forwarded-For игнорируется.
+    include /tmp/realip.inc;
 
     gzip on;
     gzip_comp_level 6;
@@ -50,6 +48,9 @@ server {
         default_type text/plain;
         return 200 "ok\n";
     }
+
+    # Сюда include security-headers не нужен: location без собственных add_header
+    # наследует их с уровня server (include в начале server-блока).
 
     # -------------------------------------------------------------------
     # Публичный базовый путь приложения (HOME_PAGE, например /mtrans/).

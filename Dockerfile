@@ -39,7 +39,11 @@ ENV NODE_ENV=production \
     API_PORT=3000 \
     DATA_DIR=/data
 
-RUN mkdir -p /data
+RUN mkdir -p /data && chown -R node:node /data
+
+# Процесс Node работает не от root. Существующий том /data переводится
+# на node:node одноразовым сервисом api-init в docker-compose.yml.
+USER node
 
 EXPOSE 3000
 
@@ -51,23 +55,32 @@ CMD ["node", "server/index.js"]
 # ---------------------------------------------------------------------------
 # 3. Раздача статики + reverse-proxy к API (обходим CORS)
 # ---------------------------------------------------------------------------
-FROM nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 AS runtime
+FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0 AS runtime
+
+# nginx-unprivileged слушает 8080 и работает от UID 101; root и capabilities не нужны.
+USER root
 
 # Адрес API и доверенный прокси подставляются в nginx.conf при старте (envsubst).
+# TRUSTED_PROXY_CIDR намеренно пуст: доверять X-Forwarded-For можно только
+# конкретному адресу реального reverse-proxy, заданному в .env.
 ENV API_ORIGIN=http://194.158.195.62:41290 \
-    TRUSTED_PROXY_CIDR=172.16.0.0/12
+    TRUSTED_PROXY_CIDR=
 
-RUN mkdir -p /etc/nginx/snippets
+RUN mkdir -p /etc/nginx/snippets /etc/nginx/templates /var/cache/nginx/mapsby \
+    && chown -R nginx:nginx /var/cache/nginx
+
 COPY docker/nginx-security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY docker/nginx-api-proxy.conf /etc/nginx/snippets/api-proxy.conf
 COPY docker/nginx.conf.template /etc/nginx/templates/default.conf.template
-COPY docker/cache-init.sh /docker-entrypoint.d/15-cache-init.sh
-RUN chmod +x /docker-entrypoint.d/15-cache-init.sh
+COPY docker/init-realip.sh /docker-entrypoint.d/15-init-realip.sh
+RUN chmod +x /docker-entrypoint.d/15-init-realip.sh
 COPY --from=build /app/dist /usr/share/nginx/html
 
-EXPOSE 80
+USER 101:101
+
+EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1 || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1
 
 CMD ["nginx", "-g", "daemon off;"]

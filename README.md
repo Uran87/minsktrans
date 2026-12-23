@@ -76,10 +76,12 @@ Vite собирает ассеты с префиксом `/mtrans/`, а nginx о
 внешний прокси может как снимать префикс, так и передавать его в контейнер.
 API автоматически становится `/mtrans/api/v1`.
 
-`docker compose` поднимает два сервиса:
+`docker compose` поднимает сервисы:
 
-- `api` — Node.js backend, SQLite (`/data/minsktrans.db`), фоновые задачи;
-- `web` — nginx со статикой SPA и проксированием `/api/*` и `/mtrans/api/*` на backend.
+- `api-init` — одноразовый `chown /data` для тома SQLite (завершается с кодом 0 до старта `api`);
+- `api` — Node.js backend от пользователя `node`, SQLite (`/data/minsktrans.db`), фоновые задачи;
+- `web` — unprivileged nginx (UID 101, внутри порт 8080) со статикой SPA и проксированием
+  `/api/*` и `/mtrans/api/*` на backend.
 
 При первом запуске backend пытается загрузить остановки, маршруты и расписания из API.
 Если API недоступен, база остаётся пустой; демо-режим при необходимости включается
@@ -117,7 +119,7 @@ APP_PORT=8081 docker compose up --build -d
 | `HOME_PAGE` | `https://nipd.by/mtrans/` | Публичный адрес; из его пути берётся базовый путь Vite (`/mtrans/`) |
 | `API_ORIGIN` | `http://194.158.195.62:41290` | Внешний API, куда backend проксирует `/api/v1/*` |
 | `MAPS_BY_API_KEY` | пусто | Ключ maps.by для серверного прокси тайлов (в `.env` — в одинарных кавычках, если содержит `$`) |
-| `TRUSTED_PROXY_CIDR` | `172.16.0.0/12` | Доверенная подсеть reverse-proxy для `set_real_ip_from` в nginx |
+| `TRUSTED_PROXY_CIDR` | пусто | Точный IP/CIDR доверенного reverse-proxy для `set_real_ip_from` (например `172.23.0.1/32`, несколько — через запятую); пусто — `X-Forwarded-For` игнорируется |
 | `VITE_API_BASE` | вычисляется (`/mtrans/api/v1`) | Путь live-API; пустое значение — от `HOME_PAGE` |
 | `VITE_MOCK_DEFAULT` | `false` | Включить демо-режим при первом открытии |
 | `VITE_DEV_API_TARGET` | `http://localhost:3000` | Куда Vite проксирует `/api` в dev-режиме |
@@ -407,21 +409,29 @@ Backend также кэширует live-ответы на несколько с
   списка job’ов и live-статусов.
 - **Rate limiting в nginx**: 20 r/s (burst 40) на `/api/` и `/mtrans/api/`, 5 r/s (burst 10)
   на `/mtrans/api/v1/` и `/api/v1/`, 50 r/s (burst 150) на тайлы. Реальный IP берётся из
-  `X-Forwarded-For` только для доверенной подсети `TRUSTED_PROXY_CIDR` (`set_real_ip_from`,
-  по умолчанию Docker-сеть `172.16.0.0/12`). Если Angie стоит в другой сети — задайте её
-  адрес/подсеть в `TRUSTED_PROXY_CIDR`; при желании дублируйте лимиты на Angie.
-- **Security-заголовки** вынесены в `docker/nginx-security-headers.conf` и подключены в каждый
-  location с собственным `add_header`: CSP, `X-Content-Type-Options`, `X-Frame-Options`,
-  `Referrer-Policy`, `Permissions-Policy`, HSTS. CSP разрешает картинки только с `self`
-  (включая проксированные тайлы) и `https://nipd.by` (слои Белгеодезии).
+  `X-Forwarded-For` только для адресов из `TRUSTED_PROXY_CIDR` (`set_real_ip_from`).
+  Список по умолчанию пуст: доверять нужно только конкретному IP Angie/шлюза, например
+  `172.23.0.1/32`; широкие подсети вроде `172.16.0.0/12` не используйте. Пока значение
+  не задано, `X-Forwarded-For` игнорируется, а лимиты считаются по IP, который видит nginx
+  (за прокси это общий IP прокси). Как найти нужный адрес: посмотрите первый столбец в
+  `docker compose logs --tail=20 web` и укажите его с `/32`; при желании дублируйте лимиты на Angie.
+- **Security-заголовки** вынесены в `docker/nginx-security-headers.conf` и подключены на
+  уровне `server`, поэтому наследуются во все location без собственных `add_header`
+  (включая `/` и `/healthz`); в location с собственным `add_header` (`/mtrans/`, `/assets/`,
+  `= /index.html` и т.д.) сниппет подключён явно: CSP, `X-Content-Type-Options`,
+  `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, HSTS. CSP разрешает картинки
+  только с `self` (включая проксированные тайлы) и `https://nipd.by` (слои Белгеодезии).
 - **Backend слушает `127.0.0.1` вне Docker**: `API_HOST` по умолчанию `127.0.0.1`,
   в `docker-compose.yml` задан `API_HOST=0.0.0.0`. Так локальный `npm run server` не открыт наружу.
-- **Docker**: у `api` включены `read_only`, `tmpfs /tmp`, `cap_drop: ALL`,
-  `no-new-privileges`, лимит памяти и ротация логов; у `web` — `read_only`, `tmpfs` для
-  `/tmp`, `/var/run`, `/etc/nginx/conf.d`, `cap_drop: ALL` с минимальным `cap_add`
-  (`CHOWN`, `SETGID`, `SETUID`, `NET_BIND_SERVICE`, `DAC_OVERRIDE`), том для кэша тайлов,
-  `no-new-privileges`, лимит памяти и ротация логов. Исходящий HTTP к внешнему API
-  (`API_ORIGIN`) лучше заменить на HTTPS/туннель, если провайдер это поддерживает.
+- **Docker**: `api` собирается с `USER node` (процесс Node работает от UID 1000), `read_only`,
+  `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, лимит памяти и ротация логов.
+  Одноразовый сервис `api-init` перед стартом `api` делает `chown -R node:node /data`, чтобы
+  перевести существующий том SQLite со старых root-файлов; у него только `CHOWN`.
+  `web` основан на `nginxinc/nginx-unprivileged` (UID 101, слушает 8080 внутри, наружу
+  проброшен `${APP_PORT}`), без capabilities (`cap_drop: ALL`), `read_only`, `tmpfs` для
+  `/tmp` и `/etc/nginx/conf.d`, с томом для кэша тайлов, `no-new-privileges`, лимитом памяти
+  и ротацией логов. Исходящий HTTP к внешнему API (`API_ORIGIN`) лучше заменить на
+  HTTPS/туннель, если провайдер это поддерживает.
 - **Ключ maps.by**: в текущих исходниках его нет, но старые коммиты публичного репозитория
   всё ещё содержат ключ. Если ключ нельзя отозвать — сделайте репозиторий приватным или
   вычистите историю; после появления нового ключа храните его только в `.env` на сервере.
