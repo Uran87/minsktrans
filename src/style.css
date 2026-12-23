@@ -73,6 +73,12 @@ button:focus-visible {
     var(--bg);
 }
 
+/* Тайлы схемы maps.by полупрозрачные (alpha 178…255): на тёмной подложке
+   они затемняются, поэтому под слоями карты должен быть светлый фон. */
+.map .ol-viewport {
+  background: #f8fafc;
+}
+
 .ol-viewport {
   outline: none;
 }
