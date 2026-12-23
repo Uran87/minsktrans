@@ -10,6 +10,10 @@ services:
     environment:
       # Внешний REST API СНОиПД. Backend проксирует /api/v1/* без сохранения.
       API_ORIGIN: ${API_ORIGIN:-http://194.158.195.62:41290}
+      # Backend слушает localhost вне Docker; в compose — все интерфейсы.
+      API_HOST: ${API_HOST:-0.0.0.0}
+      # Ключ maps.by хранится только на сервере (прокси тайлов).
+      MAPS_BY_API_KEY: ${MAPS_BY_API_KEY:-}
       DATA_DIR: /data
       JOBS_ENABLED: ${JOBS_ENABLED:-true}
       AUTO_BOOTSTRAP: ${AUTO_BOOTSTRAP:-true}
@@ -64,11 +68,28 @@ services:
     container_name: minsktrans-live
     environment:
       HOME_PAGE: ${HOME_PAGE:-https://nipd.by/mtrans/}
+      # Подсеть доверенного прокси для set_real_ip_from (Angie/шлюз Docker).
+      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-172.16.0.0/12}
+    volumes:
+      - minsktrans-cache:/var/cache/nginx
     ports:
       - "${APP_PORT:-8080}:80"
     depends_on:
       api:
         condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run
+      - /etc/nginx/conf.d
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+      - NET_BIND_SERVICE
+      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m
@@ -81,3 +102,4 @@ services:
 
 volumes:
   minsktrans-data:
+  minsktrans-cache:

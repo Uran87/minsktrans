@@ -203,14 +203,14 @@ function stopClusterIcon(color = null) {
 /* Базовые слои                                                        */
 /* ------------------------------------------------------------------ */
 
-/** Ключ доступа к схематичной карте maps.by (публичный, выдаётся провайдером). */
-const MAPS_BY_API_KEY =
-  '$2a$10$5YxlFLyokKfQDVWrShiNVOwd6I5LeM5uul8KIsZ4blZCxSIPUcA0S*$2a$10$5YxlFLyokKfQDVWrShiNVOtZ9jBbOMvBRH.8nq7.A9V/xKLPZsQJK';
-
-/** Схема без подписей: XYZ-тайлы maps.by (реальная детализация до 17 уровня). */
+/**
+ * Схема без подписей: XYZ-тайлы maps.by (реальная детализация до 17 уровня).
+ * Ходим через собственный backend: он держит ключ maps.by на сервере.
+ */
 function mapsByTiles() {
+  const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
   return new XYZ({
-    url: `https://api.maps.by/api/wmts/noLabel/QGIS/{z}/{y}/{x}?apiKey=${encodeURIComponent(MAPS_BY_API_KEY)}`,
+    url: `${base}api/tiles/mapsby/{z}/{y}/{x}`,
     maxZoom: 17,
     attributions: 'Схема: maps.by',
   });

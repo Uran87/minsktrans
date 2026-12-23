@@ -1,8 +1,13 @@
-# Rate limiting. Внешний Angie может передавать X-Forwarded-For;
-# при необходимости per-client лимиты настраиваются и на нём.
+# Rate limiting. Внешний Angie должен передавать X-Forwarded-For;
+# реальный IP берётся только из доверенной подсети (TRUSTED_PROXY_CIDR).
 limit_req_zone $binary_remote_addr zone=api_general:10m rate=20r/s;
 limit_conn_zone $binary_remote_addr zone=api_conn:10m;
 limit_req_zone $binary_remote_addr zone=api_strict:10m rate=5r/s;
+limit_req_zone $binary_remote_addr zone=tiles:10m rate=50r/s;
+
+# Кэш тайлов maps.by. Каталог /var/cache/nginx — writable-том (см. docker-compose).
+proxy_cache_path /var/cache/nginx/mapsby levels=1:2 keys_zone=mapsby:16m
+                 max_size=128m inactive=14d use_temp_path=off;
 
 server {
     listen 80;
@@ -14,6 +19,13 @@ server {
 
     server_tokens off;
     charset utf-8;
+
+    # Доверяем X-Forwarded-For только прокси из этой подсети (Angie/шлюз Docker).
+    # В Docker default bridge — 172.16.0.0/12; при другой схеме задайте
+    # TRUSTED_PROXY_CIDR (например, IP Angie) в окружении web-контейнера.
+    set_real_ip_from ${TRUSTED_PROXY_CIDR};
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
 
     gzip on;
     gzip_comp_level 6;
@@ -56,6 +68,21 @@ server {
         include /etc/nginx/snippets/api-proxy.conf;
     }
 
+    # Тайлы схемы maps.by через backend с серверным ключом и дисковым кэшем.
+    location /mtrans/api/tiles/mapsby/ {
+        limit_req zone=tiles burst=150 nodelay;
+        limit_conn api_conn 40;
+        rewrite ^/mtrans(/.*)$ $1 break;
+        include /etc/nginx/snippets/api-proxy.conf;
+        proxy_cache mapsby;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 14d;
+        proxy_cache_valid 404 1m;
+        proxy_cache_lock on;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_background_update on;
+    }
+
     location /mtrans/api/ {
         limit_req zone=api_general burst=40 nodelay;
         limit_conn api_conn 20;
@@ -87,6 +114,19 @@ server {
         limit_req zone=api_strict burst=10 nodelay;
         limit_conn api_conn 10;
         include /etc/nginx/snippets/api-proxy.conf;
+    }
+
+    location /api/tiles/mapsby/ {
+        limit_req zone=tiles burst=150 nodelay;
+        limit_conn api_conn 40;
+        include /etc/nginx/snippets/api-proxy.conf;
+        proxy_cache mapsby;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 14d;
+        proxy_cache_valid 404 1m;
+        proxy_cache_lock on;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_background_update on;
     }
 
     location /api/ {

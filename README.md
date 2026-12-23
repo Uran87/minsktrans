@@ -65,6 +65,10 @@ Vanilla JS + Vite + OpenLayers, базовые слои — maps.by и Белг�
 docker compose up --build -d
 ```
 
+Перед запуском скопируйте `.env.example` в `.env` и задайте `MAPS_BY_API_KEY`
+(в одинарных кавычках, если в ключе есть `$`) — иначе тайлы схемы будут возвращать 503.
+Ключ попадает только в контейнер `api`; в клиентский JS он больше не встраивается.
+
 Открыть: **http://localhost:8080/mtrans/**
 
 Базовый путь задаётся переменной `HOME_PAGE` (по умолчанию `https://nipd.by/mtrans/`):
@@ -112,6 +116,8 @@ APP_PORT=8081 docker compose up --build -d
 | `APP_PORT` | `8080` | Порт, на котором открывается приложение |
 | `HOME_PAGE` | `https://nipd.by/mtrans/` | Публичный адрес; из его пути берётся базовый путь Vite (`/mtrans/`) |
 | `API_ORIGIN` | `http://194.158.195.62:41290` | Внешний API, куда backend проксирует `/api/v1/*` |
+| `MAPS_BY_API_KEY` | пусто | Ключ maps.by для серверного прокси тайлов (в `.env` — в одинарных кавычках, если содержит `$`) |
+| `TRUSTED_PROXY_CIDR` | `172.16.0.0/12` | Доверенная подсеть reverse-proxy для `set_real_ip_from` в nginx |
 | `VITE_API_BASE` | вычисляется (`/mtrans/api/v1`) | Путь live-API; пустое значение — от `HOME_PAGE` |
 | `VITE_MOCK_DEFAULT` | `false` | Включить демо-режим при первом открытии |
 | `VITE_DEV_API_TARGET` | `http://localhost:3000` | Куда Vite проксирует `/api` в dev-режиме |
@@ -328,8 +334,10 @@ Backend также кэширует live-ответы на несколько с
   карточки `scrollTop` выставляется так, чтобы `.stop-item.is-next` оказалась в центре видимой области.
 - **Ошибки**: при сбое запроса показывается тост; старые маркеры остаются на карте,
   следующий тик поллинга повторяет запрос.
-- **Схема (maps.by)**: `https://api.maps.by/api/wmts/noLabel/QGIS/{z}/{y}/{x}?apiKey=...`,
-  `maxZoom` 17 (на 18–19 провайдер отдаёт пустые тайлы). Ключ задан в `src/map.js`.
+- **Схема (maps.by)**: запрашивается через backend —
+  `<base>api/tiles/mapsby/{z}/{y}/{x}` → `https://api.maps.by/api/wmts/noLabel/QGIS/{z}/{y}/{x}?apiKey=...`,
+  `maxZoom` 17 (на 18–19 провайдер отдаёт пустые тайлы). Ключ хранится только на сервере
+  (`MAPS_BY_API_KEY` в `.env`), в `src/map.js` его больше нет; nginx кэширует тайлы на диске.
 - **Спутник (Белгеодезия)**: WMTS `Base_maps/dzz_mp`,
   `https://nipd.by/elitegis/ogc/Base_maps/dzz_mp/tile/default/default28mm/{z}/{y}/{x}`,
   `maxZoom` 18 (по GetCapabilities; выше уровня нет).
@@ -387,27 +395,36 @@ Backend также кэширует live-ответы на несколько с
 
 - **Прокси `/api/v1/*` — только белый список read-only методов**: `geoinfomar`, `stops`,
   `vehicleState`, `scheduleDay`, `scoreboard`. Лишние параметры запроса отбрасываются,
-  остальные пути возвращают 404. Разрешён только `GET`.
-- **Кэш ответов внешнего API ограничен**: максимум 400 записей, TTL `LIVE_CACHE_MS`,
-  ответ больше 8 МБ отклоняется, просроченные записи чистятся раз в минуту.
+  остальные пути возвращают 404. Разрешён только `GET`. Параметры валидируются:
+  `transport` — из списка, `route` — до 16 символов, `id`/`idStop` — цифры, `txt` — `true`/`false`.
+- **Ответы upstream читаются потоково с лимитом**: 8 МБ для JSON API и 4 МБ для тайлов;
+  превышение обрывает чтение, а не буферизует ответ целиком. `fetch` не следует редиректам
+  (`redirect: 'error'`), прокси пропускает только `application/json` и отдаёт только 2xx.
+- **Кэш ответов внешнего API ограничен по числу записей и байтам**: максимум 400 записей и
+  32 МБ, TTL `LIVE_CACHE_MS`, просроченные записи чистятся раз в минуту.
 - **Без CORS `*`**: backend не отдаёт `Access-Control-Allow-*`; SPA работает same-origin.
 - **`/api/health` минимальный**: `status`, `uptimeSec` и счётчики таблиц — без пути к БД,
   списка job’ов и live-статусов.
 - **Rate limiting в nginx**: 20 r/s (burst 40) на `/api/` и `/mtrans/api/`, 5 r/s (burst 10)
-  на `/mtrans/api/v1/` и `/api/v1/`; при работе за внешним Angie настройте также лимиты
-  по реальному IP клиента на фронте (в контейнере `$binary_remote_addr` — это IP прокси).
+  на `/mtrans/api/v1/` и `/api/v1/`, 50 r/s (burst 150) на тайлы. Реальный IP берётся из
+  `X-Forwarded-For` только для доверенной подсети `TRUSTED_PROXY_CIDR` (`set_real_ip_from`,
+  по умолчанию Docker-сеть `172.16.0.0/12`). Если Angie стоит в другой сети — задайте её
+  адрес/подсеть в `TRUSTED_PROXY_CIDR`; при желании дублируйте лимиты на Angie.
 - **Security-заголовки** вынесены в `docker/nginx-security-headers.conf` и подключены в каждый
   location с собственным `add_header`: CSP, `X-Content-Type-Options`, `X-Frame-Options`,
-  `Referrer-Policy`, `Permissions-Policy`, HSTS. CSP разрешает тайлы только с
-  `api.maps.by` и `nipd.by`.
+  `Referrer-Policy`, `Permissions-Policy`, HSTS. CSP разрешает картинки только с `self`
+  (включая проксированные тайлы) и `https://nipd.by` (слои Белгеодезии).
+- **Backend слушает `127.0.0.1` вне Docker**: `API_HOST` по умолчанию `127.0.0.1`,
+  в `docker-compose.yml` задан `API_HOST=0.0.0.0`. Так локальный `npm run server` не открыт наружу.
 - **Docker**: у `api` включены `read_only`, `tmpfs /tmp`, `cap_drop: ALL`,
-  `no-new-privileges`, лимит памяти и ротация логов; у `web` — `no-new-privileges`,
-  лимит памяти и ротация логов. Исходящий HTTP к внешнему API (`API_ORIGIN`) лучше
-  заменить на HTTPS/туннель, если провайдер это поддерживает.
-- **Публичность**: репозиторий и `server/data/route-tracks.json` сейчас публичны; ключ
-  `maps.by` находится в клиентском коде и виден в DevTools. Если это нежелательно —
-  сделайте репозиторий приватным, уберите дефолтный `API_ORIGIN` из документации/конфигов,
-  ограничьте ключ по домену или проксируйте тайлы через backend.
+  `no-new-privileges`, лимит памяти и ротация логов; у `web` — `read_only`, `tmpfs` для
+  `/tmp`, `/var/run`, `/etc/nginx/conf.d`, `cap_drop: ALL` с минимальным `cap_add`
+  (`CHOWN`, `SETGID`, `SETUID`, `NET_BIND_SERVICE`, `DAC_OVERRIDE`), том для кэша тайлов,
+  `no-new-privileges`, лимит памяти и ротация логов. Исходящий HTTP к внешнему API
+  (`API_ORIGIN`) лучше заменить на HTTPS/туннель, если провайдер это поддерживает.
+- **Ключ maps.by**: в текущих исходниках его нет, но старые коммиты публичного репозитория
+  всё ещё содержат ключ. Если ключ нельзя отозвать — сделайте репозиторий приватным или
+  вычистите историю; после появления нового ключа храните его только в `.env` на сервере.
 
 ## Если API доступен на другом порту
 

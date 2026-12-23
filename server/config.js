@@ -20,6 +20,10 @@ const tracksFile =
 
 export const config = {
   apiOrigin: (process.env.API_ORIGIN || 'http://194.158.195.62:41290').replace(/\/+$/, ''),
+  apiHost: process.env.API_HOST || '127.0.0.1',
+  mapsByOrigin: (process.env.MAPS_BY_ORIGIN || 'https://api.maps.by').replace(/\/+$/, ''),
+  mapsByKey: (process.env.MAPS_BY_API_KEY || '').trim(),
+  mapsByTileTimeoutMs: numeric(process.env.MAPS_BY_TILE_TIMEOUT_MS, 10_000),
   dataDir,
   dbFile: process.env.DB_FILE || path.join(dataDir, 'minsktrans.db'),
   apiPort: numeric(process.env.API_PORT, 3000),

@@ -1,5 +1,6 @@
 import { config } from './config.js';
 import { ApiError, apiTransportValue, unwrapStatus } from './normalize.js';
+import { MAX_UPSTREAM_BYTES, readBodyLimited } from './http.js';
 
 function buildUrl(path, params = {}) {
   const url = new URL(`${config.apiOrigin}${path}`);
@@ -20,11 +21,13 @@ export async function fetchUpstream(path, params = {}, options = {}) {
   try {
     const response = await fetch(buildUrl(path, params), {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
       cache: 'no-store',
     });
 
-    const text = await response.text();
+    const body = await readBodyLimited(response, MAX_UPSTREAM_BYTES);
+    const text = body.length ? body.toString('utf8') : '';
     let payload = null;
 
     if (text) {
