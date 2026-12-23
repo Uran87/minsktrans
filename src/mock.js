@@ -292,17 +292,23 @@ export function geoInfo({ transport = 'bus' } = {}) {
 }
 
 export function stops() {
-  return [...STOP_DEFS, ...CITY_STOPS].map((stop) => ({
-    stopId: stop.id,
-    nameRu: stop.name,
-    nameBy: stop.nameBy || '',
-    nameEn: stop.nameEn || '',
-    vector: Number.isFinite(stop.vector) ? Math.round((stop.vector + 360) % 360) : 0,
-    lat: stop.lat,
-    lon: stop.lon,
-    mapPolygon: `POINT (${stop.lon} ${stop.lat})`,
-    mspsid: '',
-  }));
+  // В демо-режиме расписание есть только у маршрута №1. Остановки без
+  // расписания (CITY_STOPS) на карту и в справочник не попадают.
+  const scheduledIds = new Set(STOP_DEFS.map((stop) => stop.id));
+
+  return [...STOP_DEFS, ...CITY_STOPS]
+    .filter((stop) => scheduledIds.has(stop.id))
+    .map((stop) => ({
+      stopId: stop.id,
+      nameRu: stop.name,
+      nameBy: stop.nameBy || '',
+      nameEn: stop.nameEn || '',
+      vector: Number.isFinite(stop.vector) ? Math.round((stop.vector + 360) % 360) : 0,
+      lat: stop.lat,
+      lon: stop.lon,
+      mapPolygon: `POINT (${stop.lon} ${stop.lat})`,
+      mspsid: '',
+    }));
 }
 
 /* ------------------------------------------------------------------ */

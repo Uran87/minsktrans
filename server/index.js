@@ -418,13 +418,28 @@ async function handle(db, req, res) {
     const search = (url.searchParams.get('q') || '').trim().slice(0, 100);
     const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
     const limit = Math.min(5_000, Math.max(1, Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 5_000));
-    let sql = 'SELECT stop_id AS stopId, name, name_ru AS nameRu, name_by AS nameBy, name_en AS nameEn, lat, lon, active FROM stops WHERE active = 1';
+
+    // Показываем только остановки, которые входят в остановки хотя бы одного
+    // активного варианта маршрута (то есть по ним есть расписание/маршрут).
+    let sql = `
+      SELECT s.stop_id AS stopId, s.name, s.name_ru AS nameRu, s.name_by AS nameBy,
+             s.name_en AS nameEn, s.lat, s.lon, s.active
+        FROM stops s
+       WHERE s.active = 1
+         AND EXISTS (
+           SELECT 1
+             FROM route_variant_stops rs
+             JOIN route_variants v ON v.id = rs.variant_id
+             JOIN routes r ON r.id = v.route_id
+            WHERE rs.stop_id = s.stop_id
+              AND r.active = 1
+         )`;
     const params = [];
     if (search) {
-      sql += ' AND name LIKE ?';
+      sql += ' AND s.name LIKE ?';
       params.push(`%${search}%`);
     }
-    sql += ' ORDER BY name LIMIT ?';
+    sql += ' ORDER BY s.name LIMIT ?';
     params.push(limit);
     sendJson(res, 200, { stops: db.prepare(sql).all(...params) });
     return;
@@ -439,7 +454,7 @@ async function handle(db, req, res) {
          FROM route_variant_stops rs
          JOIN route_variants v ON v.id = rs.variant_id
          JOIN routes r ON r.id = v.route_id
-         WHERE rs.stop_id = ?
+         WHERE rs.stop_id = ? AND r.active = 1
          ORDER BY r.mtype, r.numl`,
       )
       .all(stopId);
